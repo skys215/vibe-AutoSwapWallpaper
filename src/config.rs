@@ -31,6 +31,7 @@ pub struct Config {
     pub target_display_ids: Vec<String>,
     pub display_schedules: Vec<DisplaySchedule>,
     pub original_wallpapers: Vec<OriginalWallpaper>,
+    pub location: crate::location::Location,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,6 +58,7 @@ impl Default for Config {
             target_display_ids: Vec::new(),
             display_schedules: Vec::new(),
             original_wallpapers: Vec::new(),
+            location: crate::location::Location::default(),
         }
     }
 }
@@ -116,18 +118,67 @@ impl Config {
 }
 
 pub fn validate_schedule(schedule: &Schedule) -> Option<String> {
-    let Some((hour, minute)) = schedule
-        .time
-        .split_once(':')
-        .map(|(h, m)| (h.parse::<u32>(), m.parse::<u32>()))
-    else {
-        return Some("时间格式必须是 HH:MM".into());
-    };
-    if hour.ok().filter(|h| *h < 24).is_none() || minute.ok().filter(|m| *m < 60).is_none() {
-        return Some("时间格式必须是有效的 HH:MM".into());
+    if schedule.time != "sunrise" && schedule.time != "sunset" {
+        let Some((hour, minute)) = schedule
+            .time
+            .split_once(':')
+            .map(|(h, m)| (h.parse::<u32>(), m.parse::<u32>()))
+        else {
+            return Some("时间格式必须是 HH:MM".into());
+        };
+        if hour.ok().filter(|h| *h < 24).is_none() || minute.ok().filter(|m| *m < 60).is_none() {
+            return Some("时间格式必须是有效的 HH:MM".into());
+        }
     }
     if schedule.image.trim().is_empty() || !std::path::Path::new(&schedule.image).is_file() {
         return Some("图片文件不存在或不可读，已跳过".into());
     }
     None
+}
+
+impl Schedule {
+    pub fn resolved_time(
+        &self,
+        location: &crate::location::Location,
+        date: chrono::NaiveDate,
+    ) -> Result<chrono::NaiveTime> {
+        match self.time.as_str() {
+            "sunrise" => location.solar_time(date, sunrise::SolarEvent::Sunrise),
+            "sunset" => location.solar_time(date, sunrise::SolarEvent::Sunset),
+            time => chrono::NaiveTime::parse_from_str(time, "%H:%M").context("无效的固定时间"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_configs_keep_fixed_times_and_default_location() {
+        let config: Config = serde_json::from_str(r#"{"display_schedules":[{"display_id":"test","schedules":[{"time":"08:30","image":"a.jpg"}]}]}"#).unwrap();
+        assert!(!config.location.configured);
+        let schedule = &config.display_schedules[0].schedules[0];
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        assert_eq!(
+            schedule
+                .resolved_time(&config.location, date)
+                .unwrap()
+                .to_string(),
+            "08:30:00"
+        );
+        let solar = Schedule {
+            time: "sunrise".into(),
+            image: String::new(),
+        };
+        assert!(solar.resolved_time(&config.location, date).is_err());
+        let invalid = Schedule {
+            time: "25:61".into(),
+            image: String::new(),
+        };
+        assert!(invalid.resolved_time(&config.location, date).is_err());
+        let reloaded: Config =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(reloaded.display_schedules, config.display_schedules);
+    }
 }
