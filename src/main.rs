@@ -2,6 +2,7 @@
 
 mod app;
 mod config;
+mod location;
 mod scheduler;
 mod tray;
 mod wallpaper;
