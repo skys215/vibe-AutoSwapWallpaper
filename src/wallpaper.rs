@@ -1,30 +1,26 @@
 use anyhow::{anyhow, Context, Result};
-use windows::core::HSTRING;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-
-pub fn confirm(title: &str, message: &str) -> bool {
-    unsafe {
-        MessageBoxW(
-            None,
-            &HSTRING::from(message),
-            &HSTRING::from(title),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-    }
-}
 use std::path::Path;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisplayRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
 
 #[derive(Clone, Debug)]
 pub struct DisplayInfo {
     pub id: String,
     pub name: String,
-    pub rect: windows::Win32::Foundation::RECT,
+    pub rect: DisplayRect,
 }
 
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
     use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::core::HSTRING;
     use windows::Win32::{
         Foundation::{BOOL, LPARAM, RECT},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
@@ -57,7 +53,12 @@ mod windows_impl {
                 out.push(DisplayInfo {
                     id: name.clone(),
                     name,
-                    rect: info.monitorInfo.rcMonitor,
+                    rect: DisplayRect {
+                        left: info.monitorInfo.rcMonitor.left,
+                        top: info.monitorInfo.rcMonitor.top,
+                        right: info.monitorInfo.rcMonitor.right,
+                        bottom: info.monitorInfo.rcMonitor.bottom,
+                    },
                 });
             }
             BOOL(1)
@@ -308,24 +309,150 @@ mod windows_impl {
     }
 }
 
-#[cfg(windows)]
-pub use windows_impl::diagnose;
-#[cfg(windows)]
-pub use windows_impl::{autostart, current, displays, set};
+#[cfg(not(windows))]
+mod macos_impl {
+    use super::*;
+    use std::process::Command;
+
+    fn run(script: &str) -> Result<String> {
+        let output = Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .context("运行 macOS AppleScript 失败")?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "macOS 操作失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    fn applescript_string(value: &str) -> String {
+        format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    pub fn displays() -> Result<Vec<DisplayInfo>> {
+        let count = run("tell application \"System Events\" to count of desktops")?
+            .parse::<usize>()
+            .context("无法读取 macOS 桌面数量")?;
+        Ok((1..=count)
+            .map(|index| DisplayInfo {
+                id: format!("desktop-{index}"),
+                name: format!("显示器 {index}"),
+                rect: DisplayRect::default(),
+            })
+            .collect())
+    }
+
+    fn index(display_id: &str) -> Result<usize> {
+        display_id
+            .strip_prefix("desktop-")
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .context("无效的 macOS 显示器编号")
+    }
+
+    pub fn current(display_id: &str) -> Result<String> {
+        let index = index(display_id)?;
+        run(&format!(
+            "tell application \"System Events\" to get picture of desktop {index}"
+        ))
+    }
+
+    pub fn set(display_id: &str, path: &Path) -> Result<()> {
+        if !path.is_file() {
+            return Err(anyhow!("图片文件不存在：{}", path.display()));
+        }
+        let index = index(display_id)?;
+        let path = std::fs::canonicalize(path).context("解析图片绝对路径失败")?;
+        let path = path.to_string_lossy();
+        run(&format!(
+            "tell application \"System Events\" to set picture of desktop {index} to POSIX file {}",
+            applescript_string(&path)
+        ))?;
+        Ok(())
+    }
+
+    pub fn diagnose(display_id: &str, path: &Path) -> String {
+        let mut issues = Vec::new();
+        if !path.is_file() {
+            issues.push(format!("图片文件不存在：{}", path.display()));
+        }
+        if index(display_id).is_err() {
+            issues.push(format!("目标显示器不可用：{display_id}"));
+        }
+        if path.is_file() && image::open(path).is_err() {
+            issues.push("图片无法读取或格式不受支持".into());
+        }
+        if issues.is_empty() {
+            "未发现明显问题。请确认已在系统设置中允许 AutoSwapWallpaper 控制系统事件。".into()
+        } else {
+            issues.join("；")
+        }
+    }
+
+    pub fn autostart(enabled: bool) -> Result<()> {
+        let path = directories::BaseDirs::new()
+            .context("无法找到用户目录")?
+            .home_dir()
+            .join("Library/LaunchAgents/com.autoswapwallpaper.plist");
+        if enabled {
+            let exe = std::env::current_exe()?.display().to_string();
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>Label</key><string>com.autoswapwallpaper</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>",
+                xml_escape(&exe)
+            );
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, plist)?;
+            let _ = Command::new("launchctl")
+                .args(["load", path.to_str().unwrap_or_default()])
+                .status();
+        } else if path.exists() {
+            let _ = Command::new("launchctl")
+                .args(["unload", path.to_str().unwrap_or_default()])
+                .status();
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    fn xml_escape(value: &str) -> String {
+        value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    }
+
+    pub fn confirm(title: &str, message: &str) -> bool {
+        run(&format!(
+            "display dialog {} with title {} buttons {{\"取消\", \"确定\"}} default button \"确定\"",
+            applescript_string(message),
+            applescript_string(title)
+        ))
+        .is_ok_and(|result| result.contains("确定"))
+    }
+}
 
 #[cfg(not(windows))]
-pub fn displays() -> Result<Vec<DisplayInfo>> {
-    Err(anyhow!("当前版本只支持 Windows"))
-}
-#[cfg(not(windows))]
-pub fn current(_: &str) -> Result<String> {
-    Err(anyhow!("当前版本只支持 Windows"))
-}
-#[cfg(not(windows))]
-pub fn set(_: &str, _: &Path) -> Result<()> {
-    Err(anyhow!("当前版本只支持 Windows"))
-}
-#[cfg(not(windows))]
-pub fn autostart(_: bool) -> Result<()> {
-    Ok(())
+pub use macos_impl::{autostart, confirm, current, diagnose, displays, set};
+
+#[cfg(windows)]
+pub use windows_impl::{autostart, current, diagnose, displays, set};
+
+#[cfg(windows)]
+pub fn confirm(title: &str, message: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_YESNO | MB_ICONQUESTION,
+        ) == IDYES
+    }
 }

@@ -1,6 +1,6 @@
 # AutoSwapWallpaper
 
-Rust 编写的 Windows 壁纸定时切换工具，支持指定显示器、图片预览、固定时间和日出/日落计划。
+Rust 编写的 Windows 和 macOS 壁纸定时切换工具，支持指定显示器/桌面、图片预览、固定时间和日出/日落计划。
 
 ## 运行与编译
 
@@ -8,7 +8,7 @@ Rust 编写的 Windows 壁纸定时切换工具，支持指定显示器、图片
 .\run.ps1
 ```
 
-脚本会关闭正在运行的旧程序并复用已编译的依赖。当前工具链、链接器和脚本使用开发机的绝对路径；其他电脑需要调整 `rust-toolchain.toml`、`.cargo/config.toml` 和运行脚本。
+Windows 使用 PowerShell 脚本。macOS 可直接运行 `cargo run --release`；需要在“系统设置 → 隐私与安全性 → 自动化”中允许程序控制 System Events。
 
 ## 时间与地区
 
@@ -39,6 +39,6 @@ cargo test --release --locked -j 1 live_location_services -- --ignored
 cargo build --release --locked -j 1
 ```
 
-第二条命令需要联网；显示器映射测试需要交互式 Windows 桌面。当前尚未实现 macOS 版。
+第二条命令需要联网；显示器映射测试需要交互式桌面。macOS 使用 AppleScript 读取桌面数量、读写壁纸，并通过 LaunchAgent 管理登录启动。
 
 请保留 `Cargo.lock`；其中 `url` 锁定为兼容网络库且不引入 ICU 的 `2.5.0`。
